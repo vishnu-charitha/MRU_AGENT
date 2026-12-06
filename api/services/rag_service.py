@@ -1,5 +1,4 @@
 import os
-from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
 from qdrant_client.models import Filter, FieldCondition, MatchValue
 import openai
@@ -27,10 +26,12 @@ class RAGService:
         self.qdrant_client = None
         self._connect_qdrant()
 
-        # 2. Embedding Model initialization
-        logger.info(f"[RAG_INIT] Loading embedding model: {self.model_name}")
+        # 2. Embedding Model initialization (FastEmbed ONNX)
+        from fastembed import TextEmbedding
+        fastembed_model = self.model_name if "/" in self.model_name else f"sentence-transformers/{self.model_name}"
+        logger.info(f"[RAG_INIT] Loading FastEmbed ONNX model: {fastembed_model}")
         t_emb = time.time()
-        self.model = SentenceTransformer(self.model_name)
+        self.model = TextEmbedding(model_name=fastembed_model)
         logger.info(f"[RAG_INIT] Embedding model loaded in {time.time()-t_emb:.2f}s")
 
         # 3. Reranker initialization (configurable via ENABLE_RERANKER)
@@ -183,7 +184,7 @@ class RAGService:
             expanded_query += " sgpa cgpa computation academic regulations grade points"
 
         t_emb_start = time.time()
-        vec = self.model.encode(expanded_query, normalize_embeddings=True).tolist()
+        vec = next(self.model.embed([expanded_query])).tolist()
         t_emb = time.time() - t_emb_start
 
         must_conditions = []

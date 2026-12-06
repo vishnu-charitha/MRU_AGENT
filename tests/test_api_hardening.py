@@ -189,3 +189,26 @@ def test_generate_answer_and_stream_consistency():
     assert res["sources"] == events[0]["sources"]
 
 
+def test_retrieve_uses_fastembed_without_torch():
+    import numpy as np
+
+    rag = RAGService.__new__(RAGService)
+    rag.qdrant_collection = "mrdu_knowledge_base_v3"
+    rag.reranker = None
+
+    mock_model = MagicMock()
+    mock_model.embed.return_value = iter([np.ones(384, dtype=np.float32)])
+    rag.model = mock_model
+
+    mock_qdrant = MagicMock()
+    mock_qdrant.query_points.return_value = MagicMock(points=[MockHit(0.85, content="B.Tech 10+2 PCM")])
+    rag.qdrant_client = mock_qdrant
+
+    hits = rag.retrieve("What are the B.Tech admission eligibility requirements?", limit=5)
+
+    assert len(hits) == 1
+    mock_model.embed.assert_called_once()
+    query_vec = mock_qdrant.query_points.call_args.kwargs["query"]
+    assert len(query_vec) == 384
+
+
