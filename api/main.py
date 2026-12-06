@@ -53,10 +53,12 @@ def health_check():
 def api_health_check():
     try:
         service = get_rag_service()
-        if hasattr(service, 'qdrant_client'):
+        if getattr(service, 'qdrant_client', None) is None and getattr(service, 'qdrant_url', None) and getattr(service, 'qdrant_key', None):
+            service._connect_qdrant()
+        if getattr(service, 'qdrant_client', None) is not None:
             service.qdrant_client.get_collection(service.qdrant_collection)
             return {"status": "ok", "qdrant": "connected"}
-        return {"status": "ok", "qdrant": "unconfigured"}
+        return {"status": "error", "message": "Qdrant client is not initialized", "qdrant": "disconnected"}
     except Exception as e:
         logger.error(f"Health check failed: {e}")
         return {"status": "error", "message": str(e), "qdrant": "disconnected"}

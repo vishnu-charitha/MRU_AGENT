@@ -24,24 +24,8 @@ class RAGService:
         self.openrouter_read_timeout = float(os.getenv('OPENROUTER_READ_TIMEOUT', '45.0'))
 
         # 1. Qdrant connection and collection validation
-        if not self.qdrant_url or not self.qdrant_key:
-            logger.warning("[RAG_INIT] Qdrant configuration is missing.")
-            self.qdrant_client = None
-        else:
-            logger.info(f"[RAG_INIT] Connecting to Qdrant at {self.qdrant_url[:35]}...")
-            t_qd = time.time()
-            try:
-                self.qdrant_client = QdrantClient(url=self.qdrant_url, api_key=self.qdrant_key, timeout=30.0)
-                # Validate collection exists
-                collections = [c.name for c in self.qdrant_client.get_collections().collections]
-                if self.qdrant_collection in collections:
-                    info = self.qdrant_client.get_collection(self.qdrant_collection)
-                    logger.info(f"[RAG_INIT] Qdrant connected in {time.time()-t_qd:.2f}s! Collection '{self.qdrant_collection}' active with {info.points_count} vectors.")
-                else:
-                    logger.error(f"[RAG_INIT] Configured collection '{self.qdrant_collection}' not found in Qdrant. Available collections: {collections}")
-            except Exception as e:
-                logger.error(f"[RAG_INIT] Failed to connect/validate Qdrant collection in {time.time()-t_qd:.2f}s: {e}")
-                self.qdrant_client = None
+        self.qdrant_client = None
+        self._connect_qdrant()
 
         # 2. Embedding Model initialization
         logger.info(f"[RAG_INIT] Loading embedding model: {self.model_name}")
@@ -83,6 +67,40 @@ class RAGService:
             ),
             max_retries=1
         ) if self.openrouter_key else None
+
+    def _connect_qdrant(self):
+        """Initialize and validate the Qdrant client and configured collection."""
+        import time
+
+        qdrant_url = getattr(self, 'qdrant_url', None)
+        qdrant_key = getattr(self, 'qdrant_key', None)
+        qdrant_collection = getattr(self, 'qdrant_collection', 'mrdu_knowledge_base_v3')
+
+        if not qdrant_url or not qdrant_key:
+            logger.warning("[RAG_INIT] Qdrant configuration is missing.")
+            self.qdrant_client = None
+            return
+
+        logger.info(f"[RAG_INIT] Connecting to Qdrant at {qdrant_url[:35]}...")
+        t_qd = time.time()
+        try:
+            client = QdrantClient(url=qdrant_url, api_key=qdrant_key, timeout=30.0)
+            collections = [c.name for c in client.get_collections().collections]
+            if qdrant_collection in collections:
+                info = client.get_collection(qdrant_collection)
+                logger.info(
+                    f"[RAG_INIT] Qdrant connected in {time.time()-t_qd:.2f}s! "
+                    f"Collection '{qdrant_collection}' active with {info.points_count} vectors."
+                )
+            else:
+                logger.error(
+                    f"[RAG_INIT] Configured collection '{qdrant_collection}' not found in Qdrant. "
+                    f"Available collections: {collections}"
+                )
+            self.qdrant_client = client
+        except Exception as e:
+            logger.error(f"[RAG_INIT] Failed to connect/validate Qdrant collection in {time.time()-t_qd:.2f}s: {e}")
+            self.qdrant_client = None
 
     def rewrite_query(self, query: str, history: list) -> str:
         if not history or not self.llm_client:
@@ -139,9 +157,13 @@ class RAGService:
 
 
     def retrieve(self, query: str, campus=None, category=None, program=None, regulation=None, limit=5):
-        if not hasattr(self, 'qdrant_client') or self.qdrant_client is None:
-            logger.warning("[RETRIEVE] Qdrant client not initialized. Cannot retrieve context.")
-            return []
+        if getattr(self, 'qdrant_client', None) is None:
+            if getattr(self, 'qdrant_url', None) and getattr(self, 'qdrant_key', None):
+                logger.info("[RETRIEVE] Qdrant client was uninitialized; attempting reconnection...")
+                self._connect_qdrant()
+            if getattr(self, 'qdrant_client', None) is None:
+                logger.error("[RETRIEVE] Qdrant client not initialized. Cannot retrieve context.")
+                raise RuntimeError("Qdrant client is not initialized or unreachable.")
 
         import re
         import time
@@ -204,7 +226,17 @@ class RAGService:
         logger.info(f"[RETRIEVE] Embedding: {t_emb:.3f}s | Qdrant: {t_qd:.3f}s | Reranker: {t_re:.3f}s | Total: {time.time()-t_start:.3f}s (returning top {min(limit, len(hits))})")
         return hits[:limit]
 
-    def generate_answer(self, query: str, hits, history=None):
+    @staticmethod
+    def _is_refusal_or_oos(text: str) -> bool:
+        """Return True if the generated answer is a standard refusal or out-of-scope notice."""
+        stripped = (text or "").strip()
+        return (
+            stripped.startswith("I couldn't find enough information in the MRDU knowledge base")
+            or stripped.startswith("This topic is out of scope")
+        )
+
+    def _prepare_generation(self, query: str, hits, history=None):
+        """Validate scope/score thresholds and build grounded sources and LLM messages."""
         if history is None:
             history = []
 
@@ -212,15 +244,19 @@ class RAGService:
         query_lower = query.lower()
         if any(kw in query_lower for kw in ['mba', 'bba', 'bca', 'mca', 'unrelated university']):
             return {
-                "answer": "This topic is out of scope. I can only provide information about MRDU's B.Tech and M.Tech programs.",
-                "sources": []
+                "guard_response": "This topic is out of scope. I can only provide information about MRDU's B.Tech and M.Tech programs.",
+                "out_of_scope": True,
+                "sources": [],
+                "messages": [],
             }
 
         # 2. Quality Threshold Guard
         if not hits or hits[0].score < -15.0:
             return {
-                "answer": "I couldn't find enough information in the MRDU knowledge base to answer that accurately.",
-                "sources": []
+                "guard_response": "I couldn't find enough information in the MRDU knowledge base to answer that accurately.",
+                "out_of_scope": False,
+                "sources": [],
+                "messages": [],
             }
 
         # 3. Grounded Context
@@ -275,6 +311,27 @@ Context:
             messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": query})
 
+        return {
+            "guard_response": None,
+            "out_of_scope": False,
+            "sources": sources,
+            "messages": messages,
+        }
+
+    def generate_answer(self, query: str, hits, history=None):
+        if history is None:
+            history = []
+
+        prepared = self._prepare_generation(query, hits, history)
+        if prepared["guard_response"] is not None:
+            return {
+                "answer": prepared["guard_response"],
+                "sources": []
+            }
+
+        sources = prepared["sources"]
+        messages = prepared["messages"]
+
         if self.llm_client:
             logger.info(f"[LLM] Calling OpenRouter model '{self.openrouter_model}'...")
             import time
@@ -283,9 +340,15 @@ Context:
                 resp = self.llm_client.chat.completions.create(
                     model=self.openrouter_model,
                     messages=messages,
-                    temperature=0.0
+                    temperature=0.0,
+                    max_tokens=1000
                 )
-                llm_answer = resp.choices[0].message.content
+                raw_content = resp.choices[0].message.content if resp.choices and resp.choices[0].message else None
+                llm_answer = (raw_content or "").strip()
+                if not llm_answer:
+                    logger.warning("[LLM] OpenRouter returned an empty response.")
+                    llm_answer = "The AI service returned an empty response. Please try again in a few moments."
+                    sources = []
                 logger.info(f"[LLM] OpenRouter response received in {time.time()-t_llm_start:.2f}s")
             except Exception as e:
                 logger.error(f"[LLM] OpenRouter call failed after {time.time()-t_llm_start:.2f}s: {type(e).__name__}: {e}")
@@ -294,8 +357,9 @@ Context:
         else:
             logger.warning("[LLM] OpenRouter client not configured (missing API key).")
             llm_answer = "API key missing. Unable to generate answer."
+            sources = []
 
-        if llm_answer.strip().startswith("I couldn't find enough information in the MRDU knowledge base"):
+        if self._is_refusal_or_oos(llm_answer):
             sources = []
 
         return {
@@ -308,69 +372,21 @@ Context:
         if history is None:
             history = []
 
-        # 1. Scope Guard (preserved)
-        query_lower = query.lower()
-        if any(kw in query_lower for kw in ['mba', 'bba', 'bca', 'mca', 'unrelated university']):
-            yield json.dumps({"out_of_scope": True, "clear_sources": True, "answer_chunk": "This topic is out of scope. I can only provide information about MRDU's B.Tech and M.Tech programs."}) + "\n"
+        prepared = self._prepare_generation(query, hits, history)
+        if prepared["guard_response"] is not None:
+            payload = {
+                "clear_sources": True,
+                "answer_chunk": prepared["guard_response"]
+            }
+            if prepared["out_of_scope"]:
+                payload["out_of_scope"] = True
+            yield json.dumps(payload) + "\n"
             return
 
-        # 2. Quality Threshold Guard
-        if not hits or hits[0].score < -15.0:
-            yield json.dumps({"clear_sources": True, "answer_chunk": "I couldn't find enough information in the MRDU knowledge base to answer that accurately."}) + "\n"
-            return
-
-        # 3. Grounded Context
-        context_parts = []
-        sources = []
-        for h in hits:
-            content = h.payload.get('content', '')
-            title = h.payload.get('title', 'Unknown Document')
-            url = h.payload.get('source_url', 'Unknown URL')
-            campus = h.payload.get('campus', 'main')
-            context_parts.append(f"--- Document: {title} (Campus: {campus}) ---\n{content}")
-
-            # Format source output
-            sources.append({
-                "title": f"MRDU {title}",
-                "url": url,
-                "chunk_id": h.payload.get('chunk_id', ''),
-                "score": round(h.score, 4)
-            })
-
-        context = "\n\n".join(context_parts)
-
-        system_prompt = f"""
-You are an expert academic assistant for MRDU (Malla Reddy Deemed to be University).
-Answer the user's specific question directly using ONLY the provided context.
-If the context does not contain the answer, explicitly state: "I couldn't find enough information in the MRDU knowledge base to answer that accurately."
-Keep answers concise while retaining necessary qualifications. Focus exclusively on B.Tech and M.Tech programs.
-
-CRITICAL INFERENCE RULES:
-1. Do not add campus-specific claims unless the retrieved evidence supports them.
-2. Do not introduce facts from conversational history that are absent from the retrieved context.
-3. For conflicting intake figures such as 720 and 960, explain the discrepancy only when relevant and supported; do not arbitrarily choose a figure.
-4. Never infer or explain discrepancies unless the provided knowledge-base context explicitly explains them.
-5. Recognize standard academic synonyms (e.g., "makeup exams" are equivalent to "supplementary examinations").
-6. If the context states a process is defined elsewhere (e.g., "defined in the academic regulations"), state exactly that instead of saying you couldn't find the information. Do not invent the exact formula if it's missing.
-7. If the context uses ambiguous wording like "as applicable" (e.g., "GATE/merit as applicable"), explain exactly what the source says rather than claiming it as a universal requirement or refusing to answer.
-8. If the user asks for information about a specific specialization (e.g., 'fee for B.Tech EEE') but the context only contains general information for the broader program (e.g., general 'B.Tech fee'), DO NOT say you cannot find the information. Instead, state the general program information (e.g., indicative B.Tech fee) and explicitly clarify that you could not find the specific specialization details.
-
-FORMATTING RULES:
-1. Use standard Markdown syntax (e.g., **text** for bold, - item for lists).
-2. Never output literal backslashes before Markdown characters. Do not escape Markdown syntax.
-
-Context:
-{context}
-"""
+        sources = prepared["sources"]
+        messages = prepared["messages"]
 
         yield json.dumps({"sources": sources}) + "\n"
-
-        messages = [{"role": "system", "content": system_prompt}]
-        for msg in history:
-            role = msg.role if hasattr(msg, 'role') else msg.get('role', 'user')
-            content = msg.content if hasattr(msg, 'content') else msg.get('content', '')
-            messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": query})
 
         if self.llm_client:
             logger.info(f"[LLM_STREAM] Calling OpenRouter model '{self.openrouter_model}' (stream=True)...")
@@ -380,9 +396,8 @@ Context:
                 resp = self.llm_client.chat.completions.create(
                     model=self.openrouter_model,
                     messages=messages,
-                    temperature=0.1,
+                    temperature=0.0,
                     max_tokens=1000,
-                    extra_body={"repetition_penalty": 1.1},
                     stream=True
                 )
                 full_answer = ""
@@ -396,7 +411,10 @@ Context:
 
                 logger.info(f"[LLM_STREAM] Stream completed in {time.time()-t_stream_start:.2f}s ({chunk_count} chunks, {len(full_answer)} chars).")
 
-                if full_answer.strip().startswith("I couldn't find enough information in the MRDU knowledge base") or full_answer.strip().startswith("This topic is out of scope"):
+                if not full_answer.strip():
+                    logger.warning("[LLM_STREAM] OpenRouter stream completed with empty content.")
+                    yield json.dumps({"clear_sources": True, "error": "The AI service returned an empty response. Please try again in a few moments."}) + "\n"
+                elif self._is_refusal_or_oos(full_answer):
                     yield json.dumps({"clear_sources": True}) + "\n"
                 else:
                     followups = self.generate_followup_questions(query, full_answer, history)
@@ -404,10 +422,10 @@ Context:
                         yield json.dumps({"type": "followup_questions", "questions": followups}) + "\n"
             except Exception as e:
                 logger.error(f"[LLM_STREAM] OpenRouter streaming error after {time.time()-t_stream_start:.2f}s: {type(e).__name__}: {e}")
-                yield json.dumps({"error": "The AI service is currently unavailable. Please try again in a few moments."}) + "\n"
+                yield json.dumps({"clear_sources": True, "error": "The AI service is currently unavailable. Please try again in a few moments."}) + "\n"
         else:
             logger.warning("[LLM_STREAM] OpenRouter client not configured (missing API key).")
-            yield json.dumps({"error": "API key missing. Unable to generate answer."}) + "\n"
+            yield json.dumps({"clear_sources": True, "error": "API key missing. Unable to generate answer."}) + "\n"
 
     def generate_followup_questions(self, original_query: str, full_answer: str, history: list) -> list[str]:
         if not self.llm_client:

@@ -143,3 +143,49 @@ def test_inference_guardrail_false_positive():
         for event in events
     )
 
+
+def test_retrieve_raises_when_qdrant_uninitialized():
+    rag = RAGService.__new__(RAGService)
+    rag.qdrant_client = None
+    rag.qdrant_url = None
+    rag.qdrant_key = None
+
+    with pytest.raises(RuntimeError, match="Qdrant client is not initialized"):
+        rag.retrieve("What are the B.Tech admission eligibility requirements?")
+
+
+def test_generate_answer_and_stream_consistency():
+    rag = RAGService.__new__(RAGService)
+    rag.openrouter_model = "test-model"
+    hits = [MockHit(8.4, title="Eligibility", content="10+2 with PCM; admission via JEE/state ranks/MRUCET/merit.")]
+
+    mock_llm = MagicMock()
+    non_stream_resp = MagicMock()
+    non_stream_resp.choices = [MagicMock()]
+    non_stream_resp.choices[0].message.content = "10+2 with PCM is required."
+
+    stream_resp = MagicMock()
+    stream_chunk = MagicMock()
+    stream_chunk.choices = [MagicMock()]
+    stream_chunk.choices[0].delta.content = "10+2 with PCM is required."
+    stream_resp.__iter__.return_value = [stream_chunk]
+
+    followup_resp = MagicMock()
+    followup_resp.choices = [MagicMock()]
+    followup_resp.choices[0].message.content = json.dumps({"followups": []})
+
+    mock_llm.chat.completions.create.side_effect = [non_stream_resp, stream_resp, followup_resp]
+    rag.llm_client = mock_llm
+
+    res = rag.generate_answer("What are the B.Tech admission eligibility requirements?", hits)
+    events = [json.loads(c) for c in rag.generate_answer_stream("What are the B.Tech admission eligibility requirements?", hits)]
+
+    # Verify both calls received the exact same system prompt and temperature=0.0
+    non_stream_kwargs = mock_llm.chat.completions.create.call_args_list[0].kwargs
+    stream_kwargs = mock_llm.chat.completions.create.call_args_list[1].kwargs
+    assert non_stream_kwargs["messages"] == stream_kwargs["messages"]
+    assert non_stream_kwargs["temperature"] == stream_kwargs["temperature"] == 0.0
+    assert res["answer"] == "".join(e.get("answer_chunk", "") for e in events)
+    assert res["sources"] == events[0]["sources"]
+
+
