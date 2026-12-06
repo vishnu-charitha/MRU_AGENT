@@ -55,17 +55,11 @@ class RAGService:
         if not self.openrouter_key:
             logger.warning("[RAG_INIT] OpenRouter configuration is missing.")
 
-        import httpx
         logger.info("[RAG_INIT] Initializing OpenAI client for OpenRouter...")
         self.llm_client = openai.OpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=self.openrouter_key,
-            timeout=httpx.Timeout(
-                connect=self.openrouter_connect_timeout,
-                read=self.openrouter_read_timeout,
-                write=10.0,
-                pool=10.0
-            ),
+            timeout=self.openrouter_read_timeout,
             max_retries=1
         ) if self.openrouter_key else None
 
