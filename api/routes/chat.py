@@ -54,7 +54,11 @@ async def chat_endpoint(request: ChatRequest, student_id: str = Depends(require_
     try:
         return StreamingResponse(
             rag_service.generate_answer_stream(request.question, hits, history=request.history),
-            media_type="application/x-ndjson"
+            media_type="application/x-ndjson",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
     except Exception as e:
         logger.exception("Answer streaming initialization failure")

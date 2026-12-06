@@ -2,9 +2,14 @@ services:
   - type: web
     name: mrdu-chatbot-backend
     env: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch && pip install --no-cache-dir -r requirements.txt
     startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: ENABLE_RERANKER
+        value: "false"
       - key: QDRANT_URL
         sync: false
       - key: QDRANT_API_KEY
